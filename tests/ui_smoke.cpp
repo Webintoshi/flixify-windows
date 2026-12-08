@@ -466,13 +466,17 @@ int main(int argc,char **argv) {
     if(!click(root,"welcome-trial"))return finish("Welcome trial control failed",8);
     if(!until([&]{return !repository.welcomeVisible()&&!repository.busy();}))return finish("Welcome choice failed",8);
     if(!until([&]{return repository.authenticated()&&!repository.busy()&&!repository.hero().isEmpty()&&repository.shelves().size()>0;}))return finish("Fixture login/home catalog failed: "+repository.error(),8);
-    auto collector=repository.findChild<DesktopAnalytics*>();if(!collector||!until([&]{return repository.analyticsAvailable()&&repository.analyticsChoice()=="accepted"&&!repository.analyticsPromptVisible();}))return finish("Analytics forced acceptance did not become available",75);
+    auto *collector = repository.findChild<DesktopAnalytics *>();
+    if (!collector || !until([&]{return repository.analyticsAvailable();}) ||
+        repository.analyticsChoice() != "rejected" || !collector->clientId().isEmpty() ||
+        collector->pendingCount() != 0 || repository.analyticsPromptVisible())
+        return finish("Optional usage measurement was enabled without an installation choice",75);
     if(visual(root->contentItem(),"analyticsConsentDialog")||visual(root->contentItem(),"analyticsAccept")||visual(root->contentItem(),"analyticsDecline"))return finish("Analytics consent popup is still present",76);
-    if(!repository.account()["canPlay"].toBool())return finish("Analytics acceptance changed content access",76);
+    if(!repository.account()["canPlay"].toBool())return finish("Playback access requires optional usage measurement",76);
     if(!click(root,"nav-account")||!until([&]{return repository.route()=="account";}))return finish("Account navigation failed",77);
     root->resize(1280,1100);QTest::qWait(150);
     if(visual(root->contentItem(),"analyticsConsentSetting")||!capture(root,QDir(output).filePath("account-without-analytics-consent.png")))return finish("Analytics account consent control is still present",77);
-    report["analyticsConsent"]=QJsonObject{{"configuredLoopbackOnly",true},{"forcedAccepted",true},{"popupAbsent",true},{"accountControlAbsent",true}};
+    report["analyticsConsent"]=QJsonObject{{"configuredLoopbackOnly",true},{"installDefaultDisabled",true},{"popupAbsent",true},{"accountControlAbsent",true}};
     root->resize(1280,800);if(!click(root,"nav-home"))return finish("Account return failed",78);
     if(!until([&]{return homeAtTop(root);}))return finish("Initial home title/hero did not settle at top",9);
     if(!capture(root,QDir(output).filePath("home.png")))return finish("Home screenshot failed",9);
