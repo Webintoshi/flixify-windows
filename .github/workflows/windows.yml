@@ -1,0 +1,166 @@
+name: Windows installer QA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-native-test-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-test-package:
+    runs-on: windows-2022
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      CMAKE_BUILD_PARALLEL_LEVEL: '2'
+      CTEST_PARALLEL_LEVEL: '1'
+      QT_QPA_PLATFORM: windows
+      QT_QUICK_BACKEND: software
+    steps:
+      - name: Checkout exact source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+          path: checkout
+
+      - name: Python 3.12
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.12.9'
+          check-latest: false
+
+      - name: Pinned MSVC 2022 x64 toolset
+        uses: ilammy/msvc-dev-cmd@a102174a2b586eec2ea151a69e6fd14404a8ce7c # v1.13.0
+        with:
+          arch: x64
+          vsversion: '2022'
+          toolset: '14.44'
+
+      - name: Prepare neutral source and bounded build space
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ((Get-PSDrive C).Free -lt 10GB) { throw 'At least 10 GiB free disk is required' }
+          New-Item -ItemType Directory -Path C:\flixify -ErrorAction Stop | Out-Null
+          Copy-Item -Recurse "$env:GITHUB_WORKSPACE\checkout" C:\flixify\src
+          python -m pip install --require-hashes --no-deps --only-binary=:all: -r C:\flixify\src\scripts\build-tools-windows.txt
+          if ($LASTEXITCODE -ne 0) { throw 'Pinned CMake/Ninja installation failed' }
+          python -m unittest discover -s C:\flixify\src\scripts\tests -v
+          if ($LASTEXITCODE -ne 0) { throw 'Packaging policy checks failed' }
+
+      - name: Verify and provision official Qt VLC NSIS inputs
+        run: |
+          python C:\flixify\src\scripts\provision.py --root C:\flixify --github-env $env:GITHUB_ENV
+          if ($LASTEXITCODE -ne 0) { throw 'Verified dependency provisioning failed' }
+
+      - name: Compile production application and independent tests
+        run: |
+          $env:PATH = "$env:QT_ROOT\bin;$env:PATH"
+          cmake -S C:\flixify\src -B C:\flixify\build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON "-DCMAKE_PREFIX_PATH=$env:QT_ROOT"
+          if ($LASTEXITCODE -ne 0) { throw 'CMake configure failed' }
+          cmake --build C:\flixify\build --parallel 2
+          if ($LASTEXITCODE -ne 0) { throw 'Native compile failed' }
+
+      - name: Record owned binary privacy diagnostics
+        run: |
+          @'
+          import json, sys
+          from pathlib import Path
+          source = Path("C:/flixify/src")
+          sys.path.insert(0, str(source / "scripts"))
+          from package_policy import privacy_diagnostics
+          assets = {p.name: p.read_bytes() for p in (source / "resources").iterdir() if p.suffix.lower() in {".png", ".wav", ".ico"}}
+          qt = Path("C:/flixify/Qt/6.11.3/msvc2022_64")
+          upstream = {p.name: p.read_bytes() for p in (qt / "lib").glob("Qt6EntryPoint*.lib")}
+          proof = Path("C:/flixify/build/diagnostics")
+          proof.mkdir()
+          result = privacy_diagnostics(Path("C:/flixify/build/Flixify Pro.exe").read_bytes(), assets, upstream)
+          (proof / "privacy-diagnostics.json").write_text(json.dumps(result, indent=2) + "\n")
+          '@ | python
+          if ($LASTEXITCODE -ne 0) { throw 'Owned binary diagnostic collection failed' }
+
+      - name: Run catalog repository expiry and packaging tests
+        run: |
+          $env:PATH = "$env:QT_ROOT\bin;$env:PATH"
+          ctest --test-dir C:\flixify\build --output-on-failure --no-tests=error --timeout 90
+          if ($LASTEXITCODE -ne 0) { throw 'Native CTest verification failed' }
+
+      - name: Deployed UI media proof dependencies privacy installer and hashes
+        run: |
+          $env:PATH = "$env:QT_ROOT\bin;$env:PATH"
+          $packageArgs = @('C:\flixify\src\scripts\package_windows.py', '--source', 'C:\flixify\src',
+            '--build', 'C:\flixify\build', '--output', 'C:\flixify\output', '--qt', $env:QT_ROOT,
+            '--vlc', $env:FLIXIFY_VLC_ROOT, '--dependencies', $env:FLIXIFY_DEPENDENCY_ROOT,
+            '--nsis', $env:NSIS_ROOT, '--artwork', 'C:\flixify\src\tests\artwork')
+          $qaRoot = $null
+          $qaSigner = $null
+          try {
+            $signTool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" |
+              Sort-Object { [Version]$_.Directory.Parent.Name } -Descending | Select-Object -First 1
+            if (!$signTool) { throw 'Windows SDK SignTool was not found' }
+            # This temporary signing chain is trusted only in the disposable Windows QA runner.
+            $qaRoot = New-SelfSignedCertificate -Type Custom -Subject 'CN=Flixify Windows QA Root' `
+              -CertStoreLocation 'Cert:\CurrentUser\My' -KeyUsage CertSign,CRLSign `
+              -KeyExportPolicy NonExportable -KeyAlgorithm RSA -KeyLength 2048 -HashAlgorithm SHA256 `
+              -TextExtension @('2.5.29.19={critical}{text}ca=1&pathlength=0') -NotAfter (Get-Date).AddHours(4)
+            $rootFile = 'C:\flixify\signing-qa-root.cer'
+            Export-Certificate -Cert $qaRoot -FilePath $rootFile | Out-Null
+            Import-Certificate -FilePath $rootFile -CertStoreLocation 'Cert:\LocalMachine\Root' | Out-Null
+            $qaSigner = New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=Flixify Windows Signing QA' `
+              -CertStoreLocation 'Cert:\CurrentUser\My' -Signer $qaRoot -KeyExportPolicy NonExportable `
+              -KeyAlgorithm RSA -KeyLength 2048 -HashAlgorithm SHA256 -NotAfter (Get-Date).AddHours(3)
+            $packageArgs += @('--signing-qa', '--signtool', $signTool.FullName, '--signing-thumbprint', $qaSigner.Thumbprint)
+            python @packageArgs
+            if ($LASTEXITCODE -ne 0) { throw 'Windows package or rendered verification failed' }
+          } finally {
+            if ($qaSigner) { Remove-Item "Cert:\CurrentUser\My\$($qaSigner.Thumbprint)" -DeleteKey }
+            if ($qaRoot) {
+              Remove-Item "Cert:\LocalMachine\Root\$($qaRoot.Thumbprint)" -ErrorAction SilentlyContinue
+              Remove-Item "Cert:\CurrentUser\My\$($qaRoot.Thumbprint)" -DeleteKey
+            }
+          }
+          @{
+            sourceCommit = '${{ github.sha }}'
+            runnerImage = $env:ImageVersion
+            qt = '6.11.3'
+            vlc = '3.0.24'
+            nsis = '3.11'
+            msvcToolset = $env:VCToolsVersion
+            cmake = (& cmake --version | Select-Object -First 1)
+            ninja = (& ninja --version)
+            distribution = 'signed QA'
+            automaticRelease = $false
+          } | ConvertTo-Json | Set-Content C:\flixify\output\proof\build-provenance.json -Encoding utf8
+          if ((Get-PSDrive C).Free -lt 2GB) { throw 'Build exceeded reserved disk budget' }
+
+      - name: Upload direct EXE signing and install proof
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: Flixify-Pro-Windows-x64-Signing-QA-proof-${{ github.sha }}
+          path: C:/flixify/output/proof/**
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload failure diagnostics
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: Windows-native-failure-${{ github.run_id }}
+          path: |
+            C:/flixify/build/*-test.xml
+            C:/flixify/build/diagnostics/**
+            C:/flixify/build/Flixify Pro.exe
+            C:/flixify/build/.qt/rcc/qrc_desktop_resources.cpp
+            C:/flixify/build/Testing/Temporary/LastTest.log
+            C:/flixify/build/CMakeFiles/CMakeConfigureLog.yaml
+            C:/flixify/output/proof/**
+          if-no-files-found: ignore
+          retention-days: 7
